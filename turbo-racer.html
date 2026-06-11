@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Turbo Racer - Retro LCD Racing Game</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body, #root { width: 100%; height: 100%; }
+    body { background: #2a2a2a; overflow: hidden; }
+  </style>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+  <script crossorigin src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.26.9/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const LANES = [0, 1, 2];
+    const LANE_WIDTH = 60;
+    const CAR_HEIGHT = 48;
+    const CAR_WIDTH = 36;
+    const GAME_WIDTH = LANE_WIDTH * 3 + 40;
+    const GAME_HEIGHT = 400;
+    const TICK_BASE = 200;
+    const TICK_MIN = 80;
+    const STEP = 44;
+
+    const LCD_BG = "#7b9f3a";
+    const LCD_GHOST = "rgba(26,58,26,0.08)";
+    const PLAYER_BODY = "#0f2e0f";
+    const PLAYER_ROOF = "#3a6e2a";
+    const PLAYER_DETAIL = "#0f2e0f";
+    const PLAYER_WHEEL = "#0a1f0a";
+    const ENEMY_BODY = "#4a1a0a";
+    const ENEMY_ROOF = "#8b5e3c";
+    const ENEMY_DETAIL = "#4a1a0a";
+    const ENEMY_WHEEL = "#3a0f05";
+
+    // ===================== SOUND ENGINE =====================
+    class SoundEngine {
+      constructor() { this.ctx = null; this.muted = false; this.bgNodes = null; this.bgPlaying = false; }
+      init() {
+        if (this.ctx) return;
+        try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+      }
+      beep(freq, duration, type = "square", vol = 0.12) {
+        if (!this.ctx || this.muted) return;
+        try {
+          const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+          o.type = type; o.frequency.setValueAtTime(freq, this.ctx.currentTime);
+          g.gain.setValueAtTime(vol, this.ctx.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.001, this.ctx.currentTime + duration);
+          o.connect(g); g.connect(this.ctx.destination); o.start(); o.stop(this.ctx.currentTime + duration);
+        } catch (e) {}
+      }
+      startBgMusic() {
+        if (!this.ctx || this.bgPlaying) return;
+        this.bgPlaying = true;
+        const bass = [131,131,165,165,175,175,147,147], mel = [262,330,392,330,349,440,349,294];
+        const nLen = 0.22, pLen = bass.length * nLen;
+        const mg = this.ctx.createGain();
+        mg.gain.setValueAtTime(this.muted ? 0 : 0.06, this.ctx.currentTime);
+        mg.connect(this.ctx.destination);
+        let lt = null;
+        const loop = () => {
+          if (!this.bgPlaying) return;
+          const now = this.ctx.currentTime;
+          bass.forEach((f, i) => {
+            const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+            o.type = "triangle"; o.frequency.setValueAtTime(f, now + i*nLen);
+            g.gain.setValueAtTime(0.5, now + i*nLen);
+            g.gain.exponentialRampToValueAtTime(0.01, now + i*nLen + nLen*0.9);
+            o.connect(g); g.connect(mg); o.start(now + i*nLen); o.stop(now + i*nLen + nLen);
+          });
+          mel.forEach((f, i) => {
+            const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+            o.type = "square"; o.frequency.setValueAtTime(f, now + i*nLen);
+            g.gain.setValueAtTime(0.15, now + i*nLen);
+            g.gain.exponentialRampToValueAtTime(0.01, now + i*nLen + nLen*0.85);
+            o.connect(g); g.connect(mg); o.start(now + i*nLen); o.stop(now + i*nLen + nLen);
+          });
+          for (let i = 0; i < bass.length * 2; i++) {
+            const o = this.ctx.createOscillator(), g = this.ctx.createGain();
+            o.type = "square"; o.frequency.setValueAtTime(6000 + Math.random()*2000, now + i*nLen*0.5);
+            g.gain.setValueAtTime(0.03, now + i*nLen*0.5);
+            g.gain.exponentialRampToValueAtTime(0.001, now + i*nLen*0.5 + 0.04);
+            o.connect(g); g.connect(mg); o.start(now + i*nLen*0.5); o.stop(now + i*nLen*0.5 + 0.05);
+          }
+          lt = setTimeout(loop, pLen * 1000 - 50);
+        };
+        loop();
+        this.bgNodes = { masterGain: mg, loopTimer: lt };
+      }
+      stopBgMusic() {
+        this.bgPlaying = false;
+        if (this.bgNodes) {
+          clearTimeout(this.bgNodes.loopTimer);
+          try { this.bgNodes.masterGain.disconnect(); } catch (e) {}
+          this.bgNodes = null;
+        }
+      }
+      setMuted(m) {
+        this.muted = m;
+        if (this.bgNodes) try { this.bgNodes.masterGain.gain.setValueAtTime(m ? 0 : 0.06, this.ctx.currentTime); } catch (e) {}
+      }
+      move() { this.beep(600, 0.06, "square", 0.08); }
+      dodge() { this.beep(880, 0.08, "square", 0.1); }
+      crash() { this.beep(150, 0.25, "sawtooth", 0.18); setTimeout(() => this.beep(100, 0.3, "sawtooth", 0.12), 80); }
+      gameOver() { [440,370,311,220].forEach((f,i) => setTimeout(() => this.beep(f, 0.25, "square", 0.14), i*200)); }
+      start() { this.beep(523,0.1,"square",0.1); setTimeout(()=>this.beep(659,0.1,"square",0.1),100); setTimeout(()=>this.beep(784,0.15,"square",0.12),200); }
+      milestone() { this.beep(784,0.08,"square",0.1); setTimeout(()=>this.beep(1047,0.12,"square",0.12),80); }
+      pause() { this.beep(400, 0.1, "square", 0.08); setTimeout(() => this.beep(300, 0.15, "square", 0.06), 100); }
+      unpause() { this.beep(300, 0.1, "square", 0.08); setTimeout(() => this.beep(400, 0.15, "square", 0.1), 100); }
+    }
+    const sfx = new SoundEngine();
+
+    // ===================== SAFE SPAWN =====================
+    const MIN_GAP = CAR_HEIGHT * 3;
+    function canSpawnSafely(lane, enemies) {
+      const spawnTop = -CAR_HEIGHT;
+      for (const e of enemies) { if (Math.abs(e.top - spawnTop) < MIN_GAP) return false; }
+      const proposed = { lane, top: spawnTop };
+      const allCars = [...enemies, proposed];
+      const MARGIN = CAR_HEIGHT * 1.5;
+      for (let i = 0; i < allCars.length; i++) {
+        const car = allCars[i];
+        const yMin = car.top - MARGIN, yMax = car.top + CAR_HEIGHT + MARGIN;
+        const blocked = new Set([car.lane]);
+        for (let j = 0; j < allCars.length; j++) {
+          if (i === j) continue;
+          const other = allCars[j];
+          if (other.top + CAR_HEIGHT > yMin && other.top < yMax) blocked.add(other.lane);
+        }
+        if (blocked.size >= 3) return false;
+      }
+      return true;
+    }
+
+    // ===================== PIXEL CAR =====================
+    function PixelCar({ lane, top, ghost, isPlayer }) {
+      const x = 20 + lane * LANE_WIDTH + (LANE_WIDTH - CAR_WIDTH) / 2;
+      if (ghost) {
+        const c = LCD_GHOST, r = "rgba(26,58,26,0.04)";
+        return (<g>
+          <rect x={x+6} y={top+6} width={24} height={36} fill={c}/>
+          <rect x={x+10} y={top+14} width={16} height={14} fill={r}/>
+          <rect x={x+12} y={top+16} width={12} height={4} fill={c}/>
+          <rect x={x+12} y={top+26} width={12} height={3} fill={c}/>
+          <rect x={x+2} y={top+8} width={6} height={10} fill={c}/>
+          <rect x={x+28} y={top+8} width={6} height={10} fill={c}/>
+          <rect x={x+2} y={top+30} width={6} height={10} fill={c}/>
+          <rect x={x+28} y={top+30} width={6} height={10} fill={c}/>
+        </g>);
+      }
+      const body=isPlayer?PLAYER_BODY:ENEMY_BODY, roof=isPlayer?PLAYER_ROOF:ENEMY_ROOF;
+      const detail=isPlayer?PLAYER_DETAIL:ENEMY_DETAIL, wheel=isPlayer?PLAYER_WHEEL:ENEMY_WHEEL;
+      return (<g>
+        {isPlayer && <rect x={x+4} y={top+8} width={28} height={38} rx={2} fill="rgba(0,0,0,0.12)"/>}
+        <rect x={x+6} y={top+6} width={24} height={36} fill={body} rx={1}/>
+        <rect x={x+10} y={top+14} width={16} height={14} fill={roof} rx={1}/>
+        <rect x={x+12} y={top+16} width={12} height={4} fill={detail}/>
+        <rect x={x+12} y={top+26} width={12} height={3} fill={detail}/>
+        <rect x={x+2} y={top+8} width={6} height={10} fill={wheel} rx={1}/>
+        <rect x={x+28} y={top+8} width={6} height={10} fill={wheel} rx={1}/>
+        <rect x={x+2} y={top+30} width={6} height={10} fill={wheel} rx={1}/>
+        <rect x={x+28} y={top+30} width={6} height={10} fill={wheel} rx={1}/>
+        {isPlayer && <>
+          <rect x={x+15} y={top+6} width={6} height={4} fill={PLAYER_ROOF} rx={1}/>
+          <rect x={x+15} y={top+38} width={6} height={4} fill={PLAYER_ROOF} rx={1}/>
+        </>}
+        {!isPlayer && <>
+          <rect x={x+14} y={top+3} width={8} height={2} fill={ENEMY_BODY}/>
+          <rect x={x+14} y={top+41} width={8} height={2} fill={ENEMY_BODY}/>
+        </>}
+      </g>);
+    }
+
+    function RoadMarkers({ frame }) {
+      const markers = [];
+      for (let lane = 0; lane < 2; lane++) {
+        const x = 20 + (lane + 1) * LANE_WIDTH;
+        for (let i = -1; i < 7; i++) {
+          const y = (i * 70 + (frame * 14) % 70) - 10;
+          if (y > -20 && y < GAME_HEIGHT + 10)
+            markers.push(<rect key={`m-${lane}-${i}`} x={x-1} y={y} width={2} height={24} fill="rgba(26,58,26,0.15)" rx={1}/>);
+        }
+      }
+      return <>{markers}</>;
+    }
+
+    const GHOST_POSITIONS = [
+      { lane: 0, top: 30 }, { lane: 1, top: 140 }, { lane: 2, top: 250 },
+      { lane: 0, top: 220 }, { lane: 1, top: 30 }, { lane: 2, top: 120 },
+    ];
+
+    // ===================== HOW TO PLAY POPUP =====================
+    function HowToPopup({ onClose }) {
+      const popupStyle = {
+        position: "fixed", inset: 0, zIndex: 1000,
+        display: "flex", alignItems: "center", justifyContent: "center",
+        background: "rgba(0,0,0,0.85)", fontFamily: "'Courier New', monospace", padding: 16,
+      };
+      const cardStyle = {
+        background: "linear-gradient(145deg, #3a3a3a, #222)",
+        border: "2px solid #666", borderRadius: 18,
+        padding: "22px 20px 18px", width: "min(88vw, 320px)",
+        boxShadow: "0 8px 40px rgba(0,0,0,0.7)", color: "#ccc", fontSize: 12, lineHeight: 1.6,
+      };
+      const hd = { color: LCD_BG, fontSize: 16, fontWeight: "bold", letterSpacing: 3, textAlign: "center", marginBottom: 14, textTransform: "uppercase" };
+      const sec = { marginBottom: 12 };
+      const lbl = { color: LCD_BG, fontWeight: "bold", fontSize: 11, letterSpacing: 1, marginBottom: 4 };
+      const row = { display: "flex", alignItems: "center", gap: 8, marginBottom: 4 };
+      const kbd = { background: "#444", border: "1px solid #666", borderRadius: 4, padding: "2px 7px", fontSize: 11, color: "#eee", fontFamily: "'Courier New', monospace", whiteSpace: "nowrap" };
+      const dot = { color: LCD_BG, marginRight: 4 };
+      const dvd = { height: 1, background: "#444", margin: "10px 0" };
+      const btnS = {
+        display: "block", width: "100%", marginTop: 16, padding: "12px 0",
+        background: LCD_BG, color: "#1a2a1a", border: "none", borderRadius: 10,
+        fontFamily: "'Courier New', monospace", fontWeight: "bold", fontSize: 14,
+        letterSpacing: 2, cursor: "pointer", textTransform: "uppercase",
+        boxShadow: "0 4px 12px rgba(0,0,0,0.4)", touchAction: "manipulation",
+        WebkitTapHighlightColor: "transparent",
+      };
+      return (
+        <div style={popupStyle} onClick={onClose}>
+          <div style={cardStyle} onClick={(e) => e.stopPropagation()}>
+            <div style={hd}>How To Play</div>
+            <div style={sec}><div style={lbl}>🎯 GOAL</div>
+              <div>Dodge oncoming cars by switching lanes. Survive as long as you can. Speed increases as your score grows!</div>
+            </div>
+            <div style={dvd}/>
+            <div style={sec}><div style={lbl}>⌨️ KEYBOARD</div>
+              <div style={row}><span style={kbd}>← →</span> <span>or</span> <span style={kbd}>A D</span> <span style={dot}>●</span> Switch lanes</div>
+              <div style={row}><span style={kbd}>Enter</span> <span>or</span> <span style={kbd}>Space</span> <span style={dot}>●</span> Start game</div>
+              <div style={row}><span style={kbd}>P</span> <span>or</span> <span style={kbd}>Esc</span> <span style={dot}>●</span> Pause / Resume</div>
+              <div style={row}><span style={kbd}>M</span> <span style={dot}>●</span> Mute / Unmute</div>
+            </div>
+            <div style={dvd}/>
+            <div style={sec}><div style={lbl}>📱 TOUCH SCREEN</div>
+              <div style={row}><span style={dot}>●</span> Swipe left / right on the screen</div>
+              <div style={row}><span style={dot}>●</span> Or tap the ◀ ▶ buttons below</div>
+              <div style={row}><span style={dot}>●</span> Tap START to begin, tap ⏸ to pause</div>
+            </div>
+            <div style={dvd}/>
+            <div style={sec}><div style={row}><span style={{...dot, fontSize: 14}}>♥♥♥</span> <span>You have 3 lives. Crashing costs one life.</span></div></div>
+            <button style={btnS} onClick={onClose}>Got It, Let's Race!</button>
+          </div>
+        </div>
+      );
+    }
+
+    // ===================== MAIN COMPONENT =====================
+    function RetroCarRace() {
+      const [gameState, setGameState] = useState("howto");
+      const [paused, setPaused] = useState(false);
+      const [playerLane, setPlayerLane] = useState(1);
+      const [enemies, setEnemies] = useState([]);
+      const [score, setScore] = useState(0);
+      const [highScore, setHighScore] = useState(0);
+      const [frame, setFrame] = useState(0);
+      const [speed, setSpeed] = useState(TICK_BASE);
+      const [lives, setLives] = useState(3);
+      const [flash, setFlash] = useState(false);
+      const [pressed, setPressed] = useState(null);
+      const [muted, setMuted] = useState(false);
+
+      const gameLoop = useRef(null);
+      const playerRef = useRef(1);
+      const scoreRef = useRef(0);
+      const speedRef = useRef(TICK_BASE);
+      const livesRef = useRef(3);
+      const lastScoreMilestone = useRef(0);
+      const touchFired = useRef(false);
+
+      playerRef.current = playerLane;
+      scoreRef.current = score;
+      speedRef.current = speed;
+      livesRef.current = lives;
+
+      const initAudio = useCallback(() => { sfx.init(); }, []);
+
+      const dismissHowTo = useCallback(() => {
+        if (gameState === "howto") setGameState("menu");
+      }, [gameState]);
+
+      const startGame = useCallback(() => {
+        initAudio();
+        sfx.start();
+        sfx.startBgMusic();
+        setGameState("playing");
+        setPaused(false);
+        setPlayerLane(1);
+        setEnemies([]);
+        setScore(0);
+        setSpeed(TICK_BASE);
+        setLives(3);
+        setFrame(0);
+        setFlash(false);
+        lastScoreMilestone.current = 0;
+      }, [initAudio]);
+
+      const endGame = useCallback((finalScore) => {
+        sfx.gameOver();
+        sfx.stopBgMusic();
+        setGameState("over");
+        setPaused(false);
+        setHighScore((hs) => Math.max(hs, finalScore));
+      }, []);
+
+      const togglePause = useCallback(() => {
+        if (gameState !== "playing") return;
+        initAudio();
+        setPaused((p) => {
+          if (p) { sfx.unpause(); sfx.startBgMusic(); }
+          else { sfx.pause(); sfx.stopBgMusic(); }
+          return !p;
+        });
+      }, [gameState, initAudio]);
+
+      const movePlayer = useCallback((dir) => {
+        if (gameState !== "playing" || paused) return;
+        initAudio();
+        setPlayerLane((prev) => {
+          const next = Math.max(0, Math.min(2, prev + dir));
+          if (next !== prev) sfx.move();
+          return next;
+        });
+      }, [gameState, paused, initAudio]);
+
+      const toggleMute = useCallback(() => {
+        setMuted((m) => { sfx.setMuted(!m); return !m; });
+      }, []);
+
+      const handleBtn = useCallback((action, btnId, e) => {
+        if (e.type === "touchstart") {
+          e.preventDefault();
+          touchFired.current = true;
+          setPressed(btnId);
+          action();
+        } else if (e.type === "click") {
+          if (touchFired.current) { touchFired.current = false; return; }
+          action();
+        }
+      }, []);
+
+      useEffect(() => {
+        const handler = (e) => {
+          if (gameState === "howto") {
+            if (e.key === "Enter" || e.key === " " || e.key === "Escape") dismissHowTo();
+            return;
+          }
+          if (e.key === "p" || e.key === "P" || e.key === "Escape") { togglePause(); return; }
+          if (paused) return;
+          if (e.key === "ArrowLeft" || e.key === "a") movePlayer(-1);
+          if (e.key === "ArrowRight" || e.key === "d") movePlayer(1);
+          if (e.key === "Enter" || e.key === " ") {
+            if (gameState === "menu" || gameState === "over") startGame();
+          }
+          if (e.key === "m") toggleMute();
+        };
+        window.addEventListener("keydown", handler);
+        return () => window.removeEventListener("keydown", handler);
+      }, [movePlayer, gameState, startGame, toggleMute, dismissHowTo, togglePause, paused]);
+
+      const touchStart = useRef(null);
+      const handleTouchStart = (e) => { touchStart.current = e.touches[0].clientX; };
+      const handleTouchEnd = (e) => {
+        if (touchStart.current === null) return;
+        const diff = e.changedTouches[0].clientX - touchStart.current;
+        if (Math.abs(diff) > 25) movePlayer(diff > 0 ? 1 : -1);
+        else if (gameState === "menu" || gameState === "over") startGame();
+        touchStart.current = null;
+      };
+
+      useEffect(() => {
+        if (gameState !== "playing" || paused) sfx.stopBgMusic();
+      }, [gameState, paused]);
+      useEffect(() => { return () => sfx.stopBgMusic(); }, []);
+
+      useEffect(() => {
+        if (gameState !== "playing" || paused) return;
+        const tick = () => {
+          setFrame((f) => f + 1);
+          setEnemies((prev) => {
+            let next = prev.map((e) => ({ ...e, top: e.top + STEP }));
+            const playerTop = GAME_HEIGHT - CAR_HEIGHT - 16;
+            let hit = false;
+            next = next.filter((e) => {
+              if (e.lane === playerRef.current && e.top + CAR_HEIGHT > playerTop && e.top < playerTop + CAR_HEIGHT) { hit = true; return false; }
+              return true;
+            });
+            if (hit) {
+              const newLives = livesRef.current - 1;
+              setLives(newLives);
+              setFlash(true);
+              setTimeout(() => setFlash(false), 200);
+              if (newLives <= 0) { endGame(scoreRef.current); return []; }
+              else sfx.crash();
+            }
+            next = next.filter((e) => e.top < GAME_HEIGHT + 60);
+            const dodged = prev.filter((e) => e.top < GAME_HEIGHT + 10 && e.top + STEP >= GAME_HEIGHT + 10).length;
+            if (dodged > 0) {
+              const ns = scoreRef.current + dodged * 10;
+              setScore(ns);
+              sfx.dodge();
+              if (Math.floor(ns / 100) > lastScoreMilestone.current) { lastScoreMilestone.current = Math.floor(ns / 100); sfx.milestone(); }
+              setSpeed((sp) => Math.max(TICK_MIN, sp - 1));
+            }
+            if (Math.random() < 0.55) {
+              const shuffled = [...LANES].sort(() => Math.random() - 0.5);
+              for (const lane of shuffled) {
+                if (canSpawnSafely(lane, next)) { next.push({ lane, top: -CAR_HEIGHT, id: Date.now() + Math.random() }); break; }
+              }
+            }
+            return next;
+          });
+        };
+        gameLoop.current = setInterval(tick, speedRef.current);
+        return () => clearInterval(gameLoop.current);
+      }, [gameState, speed, endGame, paused]);
+
+      const playerTop = GAME_HEIGHT - CAR_HEIGHT - 16;
+      const btnBase = {
+        border: "none", cursor: "pointer", fontFamily: "'Courier New', monospace",
+        fontWeight: "bold", WebkitTapHighlightColor: "transparent",
+        touchAction: "manipulation", outline: "none",
+      };
+
+      let centerLabel, centerAction, centerColor, centerTextColor;
+      if (gameState === "playing") {
+        centerLabel = paused ? "▶ GO" : "⏸";
+        centerAction = togglePause;
+        centerColor = paused
+          ? "radial-gradient(circle at 35% 35%, #2a6630, #1a4420)"
+          : "radial-gradient(circle at 35% 35%, #555, #2a2a2a)";
+        centerTextColor = paused ? "#7bdf7b" : "#ccc";
+      } else {
+        centerLabel = "START";
+        centerAction = startGame;
+        centerColor = pressed === "S"
+          ? "radial-gradient(circle at 50% 50%, #aa5533, #663318)"
+          : "radial-gradient(circle at 35% 35%, #884430, #552210)";
+        centerTextColor = "#ffaa77";
+      }
+
+      return (
+        <div style={{
+          minHeight: "100vh", display: "flex", flexDirection: "column",
+          alignItems: "center", justifyContent: "center",
+          background: "#2a2a2a", fontFamily: "'Courier New', monospace",
+          userSelect: "none", padding: "12px 0", boxSizing: "border-box",
+        }}>
+          <div style={{
+            background: "linear-gradient(145deg, #4a4a4a 0%, #333 40%, #222 100%)",
+            borderRadius: 28, padding: "14px 14px 22px",
+            boxShadow: "0 8px 40px rgba(0,0,0,0.7), inset 0 1px 0 rgba(255,255,255,0.08)",
+            border: "2px solid #555", width: "min(92vw, 340px)", boxSizing: "border-box",
+          }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "center", marginBottom: 6, position: "relative" }}>
+              <div style={{ textAlign: "center", color: "#aaa", fontSize: 11, letterSpacing: 6, textTransform: "uppercase", fontWeight: "bold" }}>
+                Turbo Racer
+              </div>
+              <button
+                onClick={() => { initAudio(); toggleMute(); }}
+                style={{ ...btnBase, position: "absolute", right: 0, top: -2, background: "none", color: muted ? "#666" : "#aaa", fontSize: 16, padding: "2px 6px", borderRadius: 4 }}
+                title={muted ? "Unmute (M)" : "Mute (M)"}
+              >{muted ? "🔇" : "🔊"}</button>
+            </div>
+
+            <div
+              style={{
+                background: LCD_BG, borderRadius: 8, padding: 6, border: "3px solid #555",
+                boxShadow: "inset 0 4px 16px rgba(0,0,0,0.35), inset 0 0 40px rgba(0,0,0,0.1)",
+                position: "relative", overflow: "hidden",
+              }}
+              onTouchStart={handleTouchStart} onTouchEnd={handleTouchEnd}
+            >
+              <div style={{
+                position: "absolute", inset: 0, borderRadius: 6, pointerEvents: "none", zIndex: 10,
+                background: "repeating-linear-gradient(0deg, transparent, transparent 2px, rgba(0,0,0,0.03) 2px, rgba(0,0,0,0.03) 4px)",
+              }}/>
+              <div style={{
+                display: "flex", justifyContent: "space-between", padding: "2px 8px 4px",
+                color: "#1a3a1a", fontSize: 13, fontWeight: "bold", letterSpacing: 2,
+              }}>
+                <span>SC:{String(score).padStart(5, "0")}</span>
+                <span>{Array.from({ length: 3 }).map((_, i) => (
+                  <span key={i} style={{ opacity: i < lives ? 1 : 0.15, marginLeft: 2 }}>♥</span>
+                ))}</span>
+              </div>
+              <svg width="100%" viewBox={`0 0 ${GAME_WIDTH} ${GAME_HEIGHT}`} style={{
+                display: "block", borderRadius: 4,
+                background: flash ? "rgba(26,58,26,0.3)" : "transparent", transition: "background 0.1s",
+              }}>
+                <rect x={18} y={0} width={2} height={GAME_HEIGHT} fill="rgba(26,58,26,0.2)"/>
+                <rect x={GAME_WIDTH-20} y={0} width={2} height={GAME_HEIGHT} fill="rgba(26,58,26,0.2)"/>
+                <RoadMarkers frame={frame}/>
+                {GHOST_POSITIONS.map((g, i) => <PixelCar key={`ghost-${i}`} lane={g.lane} top={g.top} ghost/>)}
+                {gameState === "playing" && <>
+                  <PixelCar lane={playerLane} top={playerTop} isPlayer/>
+                  {enemies.map((e) => <PixelCar key={e.id} lane={e.lane} top={e.top} isPlayer={false}/>)}
+                </>}
+                {(gameState === "menu" || gameState === "howto") && <g>
+                  <PixelCar lane={1} top={playerTop} isPlayer/>
+                  <PixelCar lane={0} top={80} isPlayer={false}/>
+                  <PixelCar lane={2} top={160} isPlayer={false}/>
+                  <text x={GAME_WIDTH/2} y={110} textAnchor="middle" fill="#1a3a1a" fontSize={16} fontFamily="'Courier New', monospace" fontWeight="bold">TURBO RACER</text>
+                  <text x={GAME_WIDTH/2} y={145} textAnchor="middle" fill="#1a3a1a" fontSize={9} fontFamily="'Courier New', monospace">SWIPE or USE BUTTONS</text>
+                  <text x={GAME_WIDTH/2} y={210} textAnchor="middle" fill="#1a3a1a" fontSize={10} fontFamily="'Courier New', monospace" fontWeight="bold">▶ TAP START ▶</text>
+                  <PixelCar lane={0} top={265} isPlayer/>
+                  <text x={68} y={290} fill="#1a3a1a" fontSize={8} fontFamily="'Courier New', monospace">= YOU</text>
+                  <PixelCar lane={1} top={265} isPlayer={false}/>
+                  <text x={128} y={290} fill="#1a3a1a" fontSize={8} fontFamily="'Courier New', monospace">= DODGE!</text>
+                </g>}
+                {gameState === "over" && <g>
+                  <rect x={20} y={100} width={GAME_WIDTH-40} height={140} fill={LCD_BG} stroke="#1a3a1a" strokeWidth={2} rx={4}/>
+                  <text x={GAME_WIDTH/2} y={135} textAnchor="middle" fill="#1a3a1a" fontSize={16} fontFamily="'Courier New', monospace" fontWeight="bold">GAME OVER</text>
+                  <text x={GAME_WIDTH/2} y={165} textAnchor="middle" fill="#1a3a1a" fontSize={11} fontFamily="'Courier New', monospace">SCORE: {score}</text>
+                  <text x={GAME_WIDTH/2} y={190} textAnchor="middle" fill="#1a3a1a" fontSize={9} fontFamily="'Courier New', monospace">BEST: {highScore}</text>
+                  <text x={GAME_WIDTH/2} y={225} textAnchor="middle" fill="#1a3a1a" fontSize={10} fontFamily="'Courier New', monospace" fontWeight="bold">▶ TAP TO RETRY ▶</text>
+                </g>}
+                {paused && <g>
+                  <rect x={0} y={0} width={GAME_WIDTH} height={GAME_HEIGHT} fill="rgba(123,159,58,0.75)"/>
+                  <text x={GAME_WIDTH/2} y={170} textAnchor="middle" fill="#1a3a1a" fontSize={20} fontFamily="'Courier New', monospace" fontWeight="bold">⏸ PAUSED</text>
+                  <text x={GAME_WIDTH/2} y={210} textAnchor="middle" fill="#1a3a1a" fontSize={9} fontFamily="'Courier New', monospace">Press P / Esc or tap ▶ GO</text>
+                  <text x={GAME_WIDTH/2} y={230} textAnchor="middle" fill="#1a3a1a" fontSize={9} fontFamily="'Courier New', monospace">to resume</text>
+                </g>}
+              </svg>
+            </div>
+
+            <div style={{ display: "flex", justifyContent: "center", alignItems: "center", gap: 14, marginTop: 14, padding: "0 4px" }}>
+              <button
+                onClick={(e) => handleBtn(() => movePlayer(-1), "L", e)}
+                onTouchStart={(e) => handleBtn(() => movePlayer(-1), "L", e)}
+                onTouchEnd={() => setPressed(null)}
+                style={{
+                  ...btnBase, width: 72, height: 72, borderRadius: "50%",
+                  background: pressed==="L" ? "radial-gradient(circle at 50% 50%, #666, #3a3a3a)" : "radial-gradient(circle at 35% 35%, #555, #2a2a2a)",
+                  boxShadow: pressed==="L" ? "0 1px 4px rgba(0,0,0,0.5), inset 0 2px 6px rgba(0,0,0,0.3)" : "0 4px 10px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1)",
+                  color: "#ccc", fontSize: 28, display: "flex", alignItems: "center", justifyContent: "center",
+                  transform: pressed==="L" ? "scale(0.93)" : "scale(1)", transition: "transform 0.08s, box-shadow 0.08s",
+                }}
+              >◀</button>
+              <button
+                onClick={(e) => handleBtn(centerAction, "S", e)}
+                onTouchStart={(e) => handleBtn(centerAction, "S", e)}
+                onTouchEnd={() => setPressed(null)}
+                style={{
+                  ...btnBase, width: 64, height: 64, borderRadius: "50%",
+                  background: pressed==="S" && gameState==="playing" ? "radial-gradient(circle at 50% 50%, #666, #3a3a3a)" : centerColor,
+                  boxShadow: pressed==="S" ? "0 1px 4px rgba(0,0,0,0.5), inset 0 2px 6px rgba(0,0,0,0.3)" : "0 4px 10px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1)",
+                  color: centerTextColor, fontSize: gameState==="playing" ? 16 : 10, letterSpacing: 1,
+                  transform: pressed==="S" ? "scale(0.93)" : "scale(1)", transition: "transform 0.08s, box-shadow 0.08s",
+                }}
+              >{centerLabel}</button>
+              <button
+                onClick={(e) => handleBtn(() => movePlayer(1), "R", e)}
+                onTouchStart={(e) => handleBtn(() => movePlayer(1), "R", e)}
+                onTouchEnd={() => setPressed(null)}
+                style={{
+                  ...btnBase, width: 72, height: 72, borderRadius: "50%",
+                  background: pressed==="R" ? "radial-gradient(circle at 50% 50%, #666, #3a3a3a)" : "radial-gradient(circle at 35% 35%, #555, #2a2a2a)",
+                  boxShadow: pressed==="R" ? "0 1px 4px rgba(0,0,0,0.5), inset 0 2px 6px rgba(0,0,0,0.3)" : "0 4px 10px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1)",
+                  color: "#ccc", fontSize: 28, display: "flex", alignItems: "center", justifyContent: "center",
+                  transform: pressed==="R" ? "scale(0.93)" : "scale(1)", transition: "transform 0.08s, box-shadow 0.08s",
+                }}
+              >▶</button>
+            </div>
+
+            <div style={{ textAlign: "center", color: "#555", fontSize: 8, letterSpacing: 4, marginTop: 10, textTransform: "uppercase" }}>
+              LCD Game Co. ● 1994
+            </div>
+          </div>
+
+          {gameState === "howto" && <HowToPopup onClose={dismissHowTo} />}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById("root"));
+    root.render(<RetroCarRace />);
+  </script>
+</body>
+</html>
